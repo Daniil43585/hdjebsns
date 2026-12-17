@@ -4,8 +4,7 @@ name: Build MailGen APK
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
+    branches: [main, master]
 
 permissions:
   contents: read
@@ -15,36 +14,88 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v5
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - name: Setup Java
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Extract ZIP
+        run: |
+          set -e
+          mkdir -p extracted
+          ZIP=$(find . -maxdepth 3 -type f -iname '*.zip' | head -n 1)
+          test -n "$ZIP"
+          unzip -oq "$ZIP" -d extracted
 
-      - name: Install Android SDK packages
+      - name: Find project
+        id: project
+        run: |
+          set -e
+          SETTINGS=$(find extracted -type f -name settings.gradle | head -n 1)
+          test -n "$SETTINGS"
+          DIR=$(dirname "$SETTINGS")
+          test -f "$DIR/app/build.gradle"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Fix MainActivity Java
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.dir }}
+        run: |
+          python3 - <<'PY'
+          import os
+
+          path = os.path.join(
+              os.environ["PROJECT_DIR"],
+              "app/src/main/java/com/mailgen/app/MainActivity.java"
+          )
+
+          with open(path, encoding="utf-8") as f:
+              source = f.read()
+
+          old = 'AlertDialog d=new AlertDialog.Builder(this).setTitle(m.subject).setMessage(content).setPositiveButton("Закрыть",null).setNeutralButton(m.code.isEmpty()?"Копировать письмо":"Копировать код",(x,w)->copy(m.code.isEmpty()?content:m.code)).create();d.show();'
+
+          new = '''final String copyText = m.code.isEmpty() ? content : m.code;
+                  AlertDialog d = new AlertDialog.Builder(this)
+                      .setTitle(m.subject)
+                      .setMessage(content)
+                      .setPositiveButton("Закрыть", null)
+                      .setNeutralButton(
+                          m.code.isEmpty() ? "Копировать письмо" : "Копировать код",
+                          (x, w) -> copy(copyText))
+                      .create();
+                  d.show();'''
+
+          if old not in source:
+              raise SystemExit("Ожидаемый старый код showMail не найден.")
+
+          source = source.replace(old, new, 1)
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(source)
+
+          print("showMail успешно исправлен")
+          PY
+
+      - name: Install Android SDK
         run: |
           sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
-      - name: Grant permissions
-        run: chmod +x gradlew || true
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
       - name: Build APK
         run: |
-          if [ -f gradlew ]; then
-            ./gradlew assembleDebug --stacktrace
-          else
-            gradle assembleDebug --stacktrace
-          fi
+          gradle --no-daemon -p "${{ steps.project.outputs.dir }}" assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: MailGen-debug
-          path: app/build/outputs/apk/debug/*.apk
+          path: ${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
