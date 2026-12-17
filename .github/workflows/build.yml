@@ -1,4 +1,3 @@
-
 name: Build MailGen APK
 
 on:
@@ -15,38 +14,58 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Extract ZIP
+      - name: Extract project ZIP
+        shell: bash
         run: |
           set -e
           mkdir -p extracted
           ZIP=$(find . -maxdepth 3 -type f -iname '*.zip' | head -n 1)
-          test -n "$ZIP"
+          if [ -z "$ZIP" ]; then
+            echo "ERROR: Project ZIP not found"
+            exit 1
+          fi
           unzip -oq "$ZIP" -d extracted
 
-      - name: Find project
+      - name: Locate Android project
         id: project
+        shell: bash
         run: |
           set -e
-          SETTINGS=$(find extracted -type f -name settings.gradle | head -n 1)
-          test -n "$SETTINGS"
+          SETTINGS=$(find extracted -type f \( -name settings.gradle -o -name settings.gradle.kts \) | head -n 1)
+          if [ -z "$SETTINGS" ]; then
+            echo "ERROR: settings.gradle not found"
+            exit 1
+          fi
           DIR=$(dirname "$SETTINGS")
-          test -f "$DIR/app/build.gradle"
+          if [ ! -f "$DIR/app/build.gradle" ] && [ ! -f "$DIR/app/build.gradle.kts" ]; then
+            echo "ERROR: app module not found"
+            exit 1
+          fi
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
 
-      - name: Fix MainActivity Java
+      - name: Fix MainActivity lambda
         env:
           PROJECT_DIR: ${{ steps.project.outputs.dir }}
+        shell: bash
         run: |
+          set -e
+          FILE="$PROJECT_DIR/app/src/main/java/com/mailgen/app/MainActivity.java"
+          if [ ! -f "$FILE" ]; then
+            echo "ERROR: MainActivity.java not found"
+            exit 1
+          fi
+
           python3 - <<'PY'
           import os
+          import re
 
           path = os.path.join(
               os.environ["PROJECT_DIR"],
@@ -56,31 +75,66 @@ jobs:
           with open(path, encoding="utf-8") as f:
               source = f.read()
 
-          old = 'AlertDialog d=new AlertDialog.Builder(this).setTitle(m.subject).setMessage(content).setPositiveButton("Закрыть",null).setNeutralButton(m.code.isEmpty()?"Копировать письмо":"Копировать код",(x,w)->copy(m.code.isEmpty()?content:m.code)).create();d.show();'
+          pattern = r'private\s+void\s+showMail\s*\(\s*Mail\s+m\s*\)\s*\{'
+          match = re.search(pattern, source)
 
-          new = '''final String copyText = m.code.isEmpty() ? content : m.code;
-                  AlertDialog d = new AlertDialog.Builder(this)
+          if not match:
+              raise SystemExit("ERROR: showMail(Mail m) not found")
+
+          start = match.start()
+          brace = source.find("{", match.start())
+          depth = 0
+          end = None
+
+          for i in range(brace, len(source)):
+              if source[i] == "{":
+                  depth += 1
+              elif source[i] == "}":
+                  depth -= 1
+                  if depth == 0:
+                      end = i + 1
+                      break
+
+          if end is None:
+              raise SystemExit("ERROR: showMail method is incomplete")
+
+          replacement = r'''private void showMail(Mail m) {
+              String content = "От: " + m.from
+                      + "\nТема: " + m.subject
+                      + "\nДата: " + formatDate(m.date)
+                      + "\n\n" + m.body;
+
+              if (!m.code.isEmpty()) {
+                  content += "\n\nНайденный код: " + m.code;
+              }
+
+              final String copyText = m.code.isEmpty() ? content : m.code;
+
+              AlertDialog dialog = new AlertDialog.Builder(this)
                       .setTitle(m.subject)
                       .setMessage(content)
                       .setPositiveButton("Закрыть", null)
                       .setNeutralButton(
-                          m.code.isEmpty() ? "Копировать письмо" : "Копировать код",
-                          (x, w) -> copy(copyText))
+                              m.code.isEmpty() ? "Копировать письмо" : "Копировать код",
+                              (dialogInterface, which) -> copy(copyText)
+                      )
                       .create();
-                  d.show();'''
 
-          if old not in source:
-              raise SystemExit("Ожидаемый старый код showMail не найден.")
+              dialog.show();
+          }'''
 
-          source = source.replace(old, new, 1)
+          source = source[:start] + replacement + source[end:]
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(source)
 
-          print("showMail успешно исправлен")
+          print("showMail successfully replaced")
           PY
 
-      - name: Install Android SDK
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
         run: |
           sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
@@ -91,11 +145,11 @@ jobs:
 
       - name: Build APK
         run: |
-          gradle --no-daemon -p "${{ steps.project.outputs.dir }}" assembleDebug
+          gradle --no-daemon -p "${{ steps.project.outputs.dir }}" assembleDebug --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: MailGen-debug
+          name: MailGen-APK
           path: ${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
